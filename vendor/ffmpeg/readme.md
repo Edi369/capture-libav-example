@@ -1,5 +1,6 @@
 put your ffmpeg shared build in here!
 
+```sh
 vendor
     └───ffmpeg
         ├───bin
@@ -12,3 +13,4 @@ vendor
         │   ├───libswresample
         │   └───libswscale
         └───lib
+```
