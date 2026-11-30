@@ -13,9 +13,6 @@
 #include <libswscale/swscale.h>
 #include <libavformat/avformat.h>
 
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
-
 #define RELEASE(p) \
     do { if (p) { IUnknown_Release((IUnknown *)(p)); p = NULL; } } while (0)
 
