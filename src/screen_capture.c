@@ -5,16 +5,16 @@
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 
-#include <stdio.h>
-
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
-#include "screen_capture.h"
-
+#include "libavutil/buffer.h"
+#include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext_d3d11va.h"
+
+#include "screen_capture.h"
 
 ScreenCapture* screen_capture_init(int index)
 {
@@ -22,8 +22,6 @@ ScreenCapture* screen_capture_init(int index)
 
     screen_capture->pixels = nullptr;
     screen_capture->pixels_count = 0;
-
-    screen_capture->frame_queue.state = FrameFree;
 
     screen_capture->frame_ready_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 
@@ -184,6 +182,13 @@ void screen_capture_link_ffmpeg(ScreenCapture* screen_capture)
     d3d11_frames->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
     av_hwframe_ctx_init(screen_capture->hw_frames_ref);
+
+    screen_capture->frame = av_frame_alloc();
+    if (av_hwframe_get_buffer(screen_capture->hw_frames_ref, screen_capture->frame, 0) < 0)
+    {
+        printf("av_hwframe_get_buffer failed\n");
+        av_frame_free(&screen_capture->frame);
+    }
 }
 
 void screen_capture_capture_vram(ScreenCapture* screen_capture)
@@ -196,13 +201,16 @@ void screen_capture_capture_vram(ScreenCapture* screen_capture)
 
     hr = IDXGIOutputDuplication_AcquireNextFrame(
         screen_capture->duplication,
-        1000,
+        0, // force get exactly current frame
         &frameInfo,
         &resource
     );
 
     if (FAILED(hr))
     {
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+            goto cleanup; // just ignore if timeout. screen not update/change for the time.
+
         fprintf(stderr, "IDXGIOutputDuplication_AcquireNextFrame failed: %08x\n", hr);
         goto cleanup;
     }
@@ -219,19 +227,25 @@ void screen_capture_capture_vram(ScreenCapture* screen_capture)
         goto cleanup;
     }
 
-    if (screen_capture->frame_queue.state != FrameFree)
-        goto cleanup;
-
-    screen_capture->frame_queue.frame = av_frame_alloc();
-    if (av_hwframe_get_buffer(screen_capture->hw_frames_ref, screen_capture->frame_queue.frame, 0) < 0)
+    if (screen_capture->frame == nullptr)
     {
-        printf("av_hwframe_get_buffer failed\n");
-        av_frame_unref(screen_capture->frame_queue.frame);
+        fprintf(stderr, "capture frame failed. nullptr/NULL\n");
         goto cleanup;
     }
 
-    ID3D11Texture2D* dst_tex = (ID3D11Texture2D*)screen_capture->frame_queue.frame->data[0];
-    UINT dst_subresource = (UINT)(intptr_t)screen_capture->frame_queue.frame->data[1];
+    // if (screen_capture->frame_queue.state != FrameFree)
+        // goto cleanup;
+
+    // screen_capture->frame_queue.frame = av_frame_alloc();
+    // if (av_hwframe_get_buffer(screen_capture->hw_frames_ref, screen_capture->frame_queue.frame, 0) < 0)
+    // {
+    //     printf("av_hwframe_get_buffer failed\n");
+    //     av_frame_unref(screen_capture->frame_queue.frame);
+    //     goto cleanup;
+    // }
+
+    ID3D11Texture2D* dst_tex = (ID3D11Texture2D*)screen_capture->frame->data[0];
+    UINT dst_subresource = (UINT)(intptr_t)screen_capture->frame->data[1];
 
     ID3D11DeviceContext_CopySubresourceRegion(
         screen_capture->context,
@@ -243,13 +257,12 @@ void screen_capture_capture_vram(ScreenCapture* screen_capture)
         nullptr
     );
 
-    screen_capture->frame_queue.state = FrameReady;
     SetEvent(screen_capture->frame_ready_event);
 
     cleanup:
+        if (screen_capture->duplication) IDXGIOutputDuplication_ReleaseFrame(screen_capture->duplication);
         if (frameTexture) ID3D11Texture2D_Release(frameTexture);
         if (resource) IDXGIResource_Release(resource);
-        IDXGIOutputDuplication_ReleaseFrame(screen_capture->duplication);
 }
 
 // i not sure if this work
@@ -264,17 +277,18 @@ void screen_capture_capture_ram(ScreenCapture* screen_capture)
 
     hr = IDXGIOutputDuplication_AcquireNextFrame(
         screen_capture->duplication,
-        1000,
+        0,
         &frameInfo,
         &resource
     );
 
     if (FAILED(hr))
     {
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+            goto cleanup; // just ignore if timeout. screen not update/change for the time.
+
         fprintf(stderr, "IDXGIOutputDuplication_AcquireNextFrame failed: %08x\n", hr);
         goto cleanup;
-        // return;
-        // exit(1);
     }
 
     hr = IDXGIResource_QueryInterface(
@@ -367,7 +381,7 @@ void screen_capture_unlock(ScreenCapture* screen_capture)
     LeaveCriticalSection(&screen_capture->cs);
 }
 
-void screen_capture_free(ScreenCapture* screen_capture)
+void screen_capture_release(ScreenCapture* screen_capture)
 {
     RELEASE(screen_capture->stagingTexture);
     RELEASE(screen_capture->duplication);

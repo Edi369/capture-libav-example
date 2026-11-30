@@ -191,9 +191,6 @@ int main()
 
             IAudioCaptureClient_GetBuffer(pCaptureClient, &pData, (unsigned int*)&numFramesAvailable, &flags, nullptr, nullptr);
 
-            if (!SUCCEEDED(hr))
-                goto end;
-
             int out_samples = (int)av_rescale_rnd(
                 swr_get_delay(swr_ctx, pwfx->nSamplesPerSec) + numFramesAvailable,
                 ctx->sample_rate,

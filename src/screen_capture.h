@@ -6,6 +6,8 @@
 
 #include "libavutil/buffer.h"
 #include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_d3d11va.h"
 
 #define RELEASE(p) \
     do { if (p) { IUnknown_Release((IUnknown *)(p)); p = NULL; } } while (0)
@@ -19,13 +21,13 @@ enum FrameState
     FrameFree,
     FrameBusy,
     FrameReady
-} typedef FrameState;
+};
 
 struct FrameQueue
 {
     FrameState state;
     AVFrame *frame;
-} typedef FrameQueue;
+};
 
 struct ScreenCapture
 {
@@ -42,7 +44,7 @@ struct ScreenCapture
     AVBufferRef *hw_device_ref;
     AVBufferRef *hw_frames_ref;
 
-    FrameQueue frame_queue;
+    AVFrame *frame;
     size_t queue_size;
 
     HANDLE frame_ready_event;
@@ -54,8 +56,7 @@ struct ScreenCapture
     size_t pixels_count;
 
     int width, height;
-
-} typedef ScreenCapture;
+};
 
 ScreenCapture* screen_capture_init(int index);
 
@@ -65,4 +66,4 @@ void screen_capture_capture_vram(ScreenCapture* screen_capture);
 void screen_capture_capture_ram(ScreenCapture* screen_capture);
 void screen_capture_lock(ScreenCapture* screen_capture);
 void screen_capture_unlock(ScreenCapture* screen_capture);
-void screen_capture_free(ScreenCapture* screen_capture);
+void screen_capture_release(ScreenCapture* screen_capture);

@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "audio_capture.h"
 #include "libavcodec/avcodec.h"
 #include "libavformat/avformat.h"
 #include "libavutil/avutil.h"
@@ -15,6 +16,7 @@
 
 #include "thread.h"
 #include "screen_capture.h"
+#include "audio_capture.h"
 
 int fps = 60;
 int duration = 10;
@@ -22,17 +24,27 @@ int duration = 10;
 int width = 0;
 int height = 0;
 
-ScreenCapture* screen_capture;
+ScreenCapture *screen_capture;
+AudioCapture *audio_capture;
 
 AVFormatContext* fmt_ctx;
-AVStream* stream;
-AVCodec* codec;
-AVCodecContext* ctx;
-AVPacket* pkt;
-// AVFrame *frame;
-SwsContext* ctx_sws_context;
+
+AVStream *video_stream;
+AVCodec *video_codec;
+AVCodecContext *video_codec_ctx;
+
+AVPacket* video_pkt;
+
+AVStream *audio_stream;
+AVCodec *audio_codec;
+AVCodecContext *audio_codec_ctx;
+AVFrame *audio_frame;
+
+AVPacket* audio_pkt;
 
 int64_t started_time;
+
+CRITICAL_SECTION cs_encode;
 
 static void encode(AVCodecContext* enc_ctx, AVFormatContext* format_ctx, const AVStream* stream, AVFrame* frame,
                    AVPacket* pkt)
@@ -67,7 +79,10 @@ static void encode(AVCodecContext* enc_ctx, AVFormatContext* format_ctx, const A
 
         pkt->stream_index = stream->index;
 
-        ret = av_interleaved_write_frame(format_ctx, pkt);
+        // ret = av_interleaved_write_frame(format_ctx, pkt);
+        av_write_frame(fmt_ctx, pkt);
+
+        av_packet_unref(pkt);
     }
 }
 
@@ -96,7 +111,7 @@ void capture(ThreadData* data)
     }
 }
 
-void encoder(ThreadData* data)
+void video_encoder(ThreadData* data)
 {
     while (!data->should_stop)
     {
@@ -104,42 +119,88 @@ void encoder(ThreadData* data)
 
         screen_capture_lock(screen_capture);
 
-        FrameQueue* frame_queue = &screen_capture->frame_queue;
-        if (frame_queue->state != FrameReady)
-            goto finishe;
+        AVFrame *frame = screen_capture->frame;
+        // if (frame_queue->state != FrameReady)
+            // goto end;
 
-        frame_queue->state = FrameBusy;
+        frame->pts = av_gettime_relative() - started_time;
 
-        int ret = av_frame_make_writable(frame_queue->frame);
-        if (ret < 0)
-        {
-            fprintf(stderr, "Could not allocate the video frame data\n");
-            goto finishe;
-        }
+        EnterCriticalSection(&cs_encode);
+            encode(video_codec_ctx, fmt_ctx, video_stream, frame, video_pkt);
+        LeaveCriticalSection(&cs_encode);
 
-        frame_queue->frame->pts = av_gettime_relative() - started_time;
-
-        encode(ctx, fmt_ctx, stream, frame_queue->frame, pkt);
-
-        frame_queue->state = FrameFree;
-        if (frame_queue->frame)
-            av_frame_free(&frame_queue->frame);
-
-    finishe:
+    end:
         screen_capture_unlock(screen_capture);
     }
 }
 
-void writer(ThreadData* data)
+void audio_encoder(ThreadData* data)
 {
-    // while (!data->should_stop)
-    // {
-    // }
+    double sleep_time_d = (double)audio_frame->nb_samples / (double)audio_codec_ctx->sample_rate * AV_TIME_BASE;
+    int64_t sleep_time = sleep_time_d;
+
+    while (!data->should_stop)
+    {
+        int total = 0;
+
+        unsigned int packetLength = 0;
+        IAudioCaptureClient_GetNextPacketSize(audio_capture->pCaptureClient, &packetLength);
+
+        while (packetLength > 0)
+        {
+            byte* pData = nullptr;
+            int numFramesAvailable = 0;
+            unsigned long flags = 0;
+
+            IAudioCaptureClient_GetBuffer(audio_capture->pCaptureClient, &pData, (unsigned int*)&numFramesAvailable, &flags, nullptr, nullptr);
+
+            total += numFramesAvailable;
+
+            int out_samples = (int)av_rescale_rnd(
+                swr_get_delay(audio_capture->swr_ctx, audio_capture->pwfx->nSamplesPerSec) + numFramesAvailable,
+                audio_capture->sample_rate,
+                audio_capture->pwfx->nSamplesPerSec,
+                AV_ROUND_UP
+            );
+
+            out_samples = swr_convert(audio_capture->swr_ctx, audio_capture->samples, out_samples, (const byte**)&pData, numFramesAvailable);
+
+            av_audio_fifo_write(audio_capture->fifo, (void**)audio_capture->samples, out_samples);
+            IAudioCaptureClient_ReleaseBuffer(audio_capture->pCaptureClient, numFramesAvailable);
+
+            IAudioCaptureClient_GetNextPacketSize(audio_capture->pCaptureClient, &packetLength);
+        }
+
+        // printf("total: %i, fifo size: %i, sleep time: %lli, pts: %i\n", total, av_audio_fifo_size(audio_capture->fifo), sleep_time, pts);
+
+        av_frame_make_writable(audio_frame);
+
+        if (av_audio_fifo_size(audio_capture->fifo) >= audio_capture->frame_size)
+        {
+            av_audio_fifo_read(audio_capture->fifo, (void**)audio_frame->data, audio_capture->frame_size);
+            // av_audio_fifo_reset(audio_capture->fifo);
+        } else
+        {
+            av_samples_set_silence(audio_frame->data, 0, audio_capture->frame_size, audio_capture->ch_layout.nb_channels, audio_capture->sample_fmt);
+        }
+
+        audio_frame->pts = av_gettime_relative() - started_time;
+
+        EnterCriticalSection(&cs_encode);
+            encode(audio_codec_ctx, fmt_ctx, audio_stream, audio_frame, audio_pkt);
+        LeaveCriticalSection(&cs_encode);
+
+        timeBeginPeriod(1);
+        av_usleep(sleep_time);
+        timeEndPeriod(1);
+    }
 }
 
 int main()
 {
     printf("starting.\n");
+
+    InitializeCriticalSection(&cs_encode);
 
     screen_capture = screen_capture_init(0);
     screen_capture_link_ffmpeg(screen_capture);
@@ -154,41 +215,73 @@ int main()
         "test.mp4"
     );
 
-    stream = avformat_new_stream(fmt_ctx, nullptr);
-
+    // video
     // codec = (AVCodec*)avcodec_find_encoder_by_name("libx264");
-    codec = (AVCodec*)avcodec_find_encoder_by_name("h264_nvenc");
+    video_codec = (AVCodec*)avcodec_find_encoder_by_name("h264_nvenc");
+    video_codec_ctx = avcodec_alloc_context3(video_codec);
 
-    ctx = avcodec_alloc_context3(codec);
+    video_codec_ctx->hw_frames_ctx = screen_capture->hw_frames_ref;
 
-    pkt = av_packet_alloc();
+    video_codec_ctx->bit_rate = width * height * 4;
+    video_codec_ctx->width = width;
+    video_codec_ctx->height = height;
 
-    ctx->hw_frames_ctx = screen_capture->hw_frames_ref;
+    video_codec_ctx->time_base = (AVRational){.num = 1,   .den = AV_TIME_BASE};
+    video_codec_ctx->framerate = (AVRational){.num = fps, .den = 1};
 
-    ctx->bit_rate = width * height * 4;
-    ctx->width = width;
-    ctx->height = height;
-
-    ctx->time_base = (AVRational){.num = 1,   .den = AV_TIME_BASE};
-    ctx->framerate = (AVRational){.num = fps, .den = 1};
-
-    ctx->gop_size = fps * 5;
-    ctx->max_b_frames = 0;
-    ctx->pix_fmt = AV_PIX_FMT_D3D11;
+    video_codec_ctx->gop_size = fps * 5;
+    video_codec_ctx->max_b_frames = 0;
+    video_codec_ctx->pix_fmt = AV_PIX_FMT_D3D11;
     // ctx->pix_fmt = AV_PIX_FMT_YUV420P;
     // ctx->hw_frames_ctx = av_buffer_ref(frames);
 
     int ret;
 
-    ret = avcodec_open2(ctx, codec, nullptr);
+    ret = avcodec_open2(video_codec_ctx, video_codec, nullptr);
     if (ret < 0)
     {
-        fprintf(stderr, "Could not open codec: %s\n", av_err2str(ret));
+        fprintf(stderr, "Could not open video codec: %s\n", av_err2str(ret));
         exit(1);
     }
 
-    avcodec_parameters_from_context(stream->codecpar, ctx);
-    stream->time_base = ctx->time_base;
+    video_stream = avformat_new_stream(fmt_ctx, nullptr);
+    video_stream->time_base = video_codec_ctx->time_base;
+    avcodec_parameters_from_context(video_stream->codecpar, video_codec_ctx);
+
+    // audio
+    audio_codec = (AVCodec*)avcodec_find_encoder_by_name("aac");
+    audio_codec_ctx = avcodec_alloc_context3(audio_codec);
+
+    audio_codec_ctx->bit_rate = 128000;
+    audio_codec_ctx->sample_rate = 48000;
+    audio_codec_ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+
+    av_channel_layout_default(&audio_codec_ctx->ch_layout, 2);
+
+    audio_codec_ctx->time_base = (AVRational){.num = 1,   .den = AV_TIME_BASE};
+
+    ret = avcodec_open2(audio_codec_ctx, audio_codec, nullptr);
+    if (ret < 0)
+    {
+        fprintf(stderr, "Could not open audio codec: %s\n", av_err2str(ret));
+        exit(1);
+    }
+
+    audio_stream = avformat_new_stream(fmt_ctx, nullptr);
+    avcodec_parameters_from_context(audio_stream->codecpar, audio_codec_ctx);
+    audio_stream->time_base = audio_codec_ctx->time_base;
+
+    audio_frame = av_frame_alloc();
+    audio_frame->nb_samples = audio_codec_ctx->frame_size;
+    audio_frame->format = audio_codec_ctx->sample_fmt;
+    av_channel_layout_copy(&audio_frame->ch_layout, &audio_codec_ctx->ch_layout);
+
+    av_frame_get_buffer(audio_frame, 0);
+
+    audio_capture = audio_capture_init(audio_codec_ctx);
+
+    video_pkt = av_packet_alloc();
+    audio_pkt = av_packet_alloc();
 
     avio_open(&fmt_ctx->pb, "test.mp4", AVIO_FLAG_WRITE);
     ret = avformat_write_header(fmt_ctx, nullptr);
@@ -198,56 +291,43 @@ int main()
         exit(1);
     }
 
-    // frame = av_frame_alloc();
-    // frame->format = ctx->pix_fmt;
-    // frame->width = ctx->width;
-    // frame->height = ctx->height;
-
-    // ret = av_frame_get_buffer(frame, 0);
-    if (ret < 0)
-    {
-        fprintf(stderr, "Could not allocate the video frame data\n");
-        exit(1);
-    }
-
-    ctx_sws_context = sws_getContext(width, height, AV_PIX_FMT_BGRA,
-                                     ctx->width, ctx->height, AV_PIX_FMT_YUV420P,
-                                     SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+    audio_capture_start(audio_capture);
 
     started_time = av_gettime_relative();
 
     Thread* thread_capture = thread_create("capture");
     thread_run(thread_capture, capture, nullptr);
 
-    Thread* thread_encoder = thread_create("encoder");
-    thread_run(thread_encoder, encoder, nullptr);
+    Thread* thread_video_encoder = thread_create("video_encoder");
+    thread_run(thread_video_encoder, video_encoder, nullptr);
 
-    // Thread* thread_writer = thread_create("writer");
-    // thread_run(thread_writer, writer, nullptr);
+    Thread* thread_audio_encoder = thread_create("audio_encoder");
+    thread_run(thread_audio_encoder, audio_encoder, nullptr);
 
     Sleep(duration * 1000);
 
     printf("stoping.\n");
 
     thread_stop(thread_capture);
-    thread_stop(thread_encoder);
-    // thread_stop(thread_writer);
+    thread_stop(thread_video_encoder);
+    thread_stop(thread_audio_encoder);
 
     // printf("waiting.\n");
 
     printf("[capture] waiting.\n");
     thread_wait(thread_capture);
     printf("[encoder] waiting.\n");
-    thread_wait(thread_encoder);
-    // thread_wait(thread_writer);
+    thread_wait(thread_video_encoder);
+    thread_wait(thread_audio_encoder);
 
     printf("finished.\n");
 
     thread_free(thread_capture);
-    thread_free(thread_encoder);
-    // thread_free(thread_writer);
+    thread_free(thread_video_encoder);
+    thread_free(thread_audio_encoder);
 
-    encode(ctx, fmt_ctx, stream, nullptr, pkt);
+    encode(video_codec_ctx, fmt_ctx, video_stream, nullptr, video_pkt);
+    encode(audio_codec_ctx, fmt_ctx, audio_stream, nullptr, audio_pkt);
 
     av_write_trailer(fmt_ctx);
 
@@ -255,10 +335,16 @@ int main()
 
     avformat_free_context(fmt_ctx);
 
-    avcodec_free_context(&ctx);
-    av_packet_free(&pkt);
+    avcodec_free_context(&video_codec_ctx);
+    avcodec_free_context(&audio_codec_ctx);
 
-    screen_capture_free(screen_capture);
+    av_packet_free(&video_pkt);
+    av_packet_free(&audio_pkt);
+
+    screen_capture_release(screen_capture);
+    audio_capture_release(audio_capture);
+
+    DeleteCriticalSection(&cs_encode);
 
     return 0;
 }
