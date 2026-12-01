@@ -19,7 +19,7 @@
 #include "audio_capture.h"
 
 int fps = 60;
-int duration = 10;
+int duration = 30;
 
 int width = 0;
 int height = 0;
@@ -86,48 +86,65 @@ static void encode(AVCodecContext* enc_ctx, AVFormatContext* format_ctx, const A
     }
 }
 
-void capture(ThreadData* data)
-{
-    double target_time = 1.0 / fps;
-    int64_t target_time_time_base = (int64_t)(target_time * AV_TIME_BASE);
+// void capture(ThreadData* data)
+// {
+    // double target_time = 1.0 / fps;
+    // int64_t target_time_time_base = (int64_t)(target_time * AV_TIME_BASE);
 
-    while (!data->should_stop)
-    {
-        timeBeginPeriod(1);
-
-        int64_t started_time_capture = av_gettime_relative();
-
-        screen_capture_lock(screen_capture);
-        screen_capture_capture_vram(screen_capture);
-        screen_capture_unlock(screen_capture);
-
-        int64_t processed_time = av_gettime_relative() - started_time_capture;
-        int64_t sleep = target_time_time_base - processed_time;
-
-        if (sleep > 0)
-            av_usleep(sleep);
-
-        timeEndPeriod(1);
-    }
-}
+    // while (!data->should_stop)
+    // {
+        // // timeBeginPeriod(1);
+        //
+        // // int64_t started_time_capture = av_gettime_relative();
+        //
+        // screen_capture_lock(screen_capture);
+        // screen_capture_capture_vram(screen_capture);
+        // screen_capture_unlock(screen_capture);
+        //
+        // int64_t processed_time = av_gettime_relative() - started_time_capture;
+        // int64_t sleep = target_time_time_base - processed_time;
+        //
+        // if (sleep > 0)
+        //     av_usleep(sleep);
+        //
+        // timeEndPeriod(1);
+    // }
+// }
 
 void video_encoder(ThreadData* data)
 {
+    int64_t target_frame_us = av_rescale_q(1,
+        (AVRational){1, fps},
+        (AVRational){1, AV_TIME_BASE});
+
+    int64_t next_frame = started_time;
+
     while (!data->should_stop)
     {
-        WaitForSingleObject(screen_capture->frame_ready_event, 16);
+        screen_capture_capture_vram(screen_capture);
 
         screen_capture_lock(screen_capture);
 
         AVFrame *frame = screen_capture->frame;
-        // if (frame_queue->state != FrameReady)
-            // goto end;
 
         frame->pts = av_gettime_relative() - started_time;
 
         EnterCriticalSection(&cs_encode);
             encode(video_codec_ctx, fmt_ctx, video_stream, frame, video_pkt);
         LeaveCriticalSection(&cs_encode);
+
+        next_frame += target_frame_us;
+        int64_t sleep_time = next_frame - av_gettime_relative();
+
+        if (sleep_time > 0)
+        {
+            timeBeginPeriod(1);
+            av_usleep(sleep_time);
+            timeEndPeriod(1);
+        } else
+        {
+            next_frame = av_gettime_relative();
+        }
 
     end:
         screen_capture_unlock(screen_capture);
@@ -136,13 +153,10 @@ void video_encoder(ThreadData* data)
 
 void audio_encoder(ThreadData* data)
 {
-    double sleep_time_d = (double)audio_frame->nb_samples / (double)audio_codec_ctx->sample_rate * AV_TIME_BASE;
-    int64_t sleep_time = sleep_time_d;
+    int64_t next_pts = 0;
 
     while (!data->should_stop)
     {
-        int total = 0;
-
         unsigned int packetLength = 0;
         IAudioCaptureClient_GetNextPacketSize(audio_capture->pCaptureClient, &packetLength);
 
@@ -153,8 +167,6 @@ void audio_encoder(ThreadData* data)
             unsigned long flags = 0;
 
             IAudioCaptureClient_GetBuffer(audio_capture->pCaptureClient, &pData, (unsigned int*)&numFramesAvailable, &flags, nullptr, nullptr);
-
-            total += numFramesAvailable;
 
             int out_samples = (int)av_rescale_rnd(
                 swr_get_delay(audio_capture->swr_ctx, audio_capture->pwfx->nSamplesPerSec) + numFramesAvailable,
@@ -171,28 +183,48 @@ void audio_encoder(ThreadData* data)
             IAudioCaptureClient_GetNextPacketSize(audio_capture->pCaptureClient, &packetLength);
         }
 
-        // printf("total: %i, fifo size: %i, sleep time: %lli, pts: %i\n", total, av_audio_fifo_size(audio_capture->fifo), sleep_time, pts);
-
         av_frame_make_writable(audio_frame);
 
         if (av_audio_fifo_size(audio_capture->fifo) >= audio_capture->frame_size)
         {
-            av_audio_fifo_read(audio_capture->fifo, (void**)audio_frame->data, audio_capture->frame_size);
-            // av_audio_fifo_reset(audio_capture->fifo);
+            while (av_audio_fifo_size(audio_capture->fifo) >= audio_capture->frame_size)
+            {
+                av_audio_fifo_read(audio_capture->fifo, (void**)audio_frame->data, audio_capture->frame_size);
+
+                audio_frame->pts = next_pts;
+
+                EnterCriticalSection(&cs_encode);
+                    encode(audio_codec_ctx, fmt_ctx, audio_stream, audio_frame, audio_pkt);
+                LeaveCriticalSection(&cs_encode);
+
+                next_pts += audio_frame->nb_samples;
+            }
         } else
         {
             av_samples_set_silence(audio_frame->data, 0, audio_capture->frame_size, audio_capture->ch_layout.nb_channels, audio_capture->sample_fmt);
+
+            audio_frame->pts = next_pts;
+
+            EnterCriticalSection(&cs_encode);
+                encode(audio_codec_ctx, fmt_ctx, audio_stream, audio_frame, audio_pkt);
+            LeaveCriticalSection(&cs_encode);
+
+            next_pts += audio_frame->nb_samples;
         }
 
-        audio_frame->pts = av_gettime_relative() - started_time;
+        int64_t due = started_time + av_rescale_q(next_pts,
+            audio_codec_ctx->time_base,
+            (AVRational){1, AV_TIME_BASE});
+        int64_t sleep_time = due - av_gettime_relative();
 
-        EnterCriticalSection(&cs_encode);
-            encode(audio_codec_ctx, fmt_ctx, audio_stream, audio_frame, audio_pkt);
-        LeaveCriticalSection(&cs_encode);
+        // printf("fifo size: %i, sleep time: %lli, pts: %i, next_pts: %lli\n", av_audio_fifo_size(audio_capture->fifo), sleep_time, 0, next_pts);
 
-        timeBeginPeriod(1);
-        av_usleep(sleep_time);
-        timeEndPeriod(1);
+        if (sleep_time > 0)
+        {
+            timeBeginPeriod(1);
+            av_usleep(sleep_time);
+            timeEndPeriod(1);
+        }
     }
 }
 
@@ -258,7 +290,7 @@ int main()
 
     av_channel_layout_default(&audio_codec_ctx->ch_layout, 2);
 
-    audio_codec_ctx->time_base = (AVRational){.num = 1,   .den = AV_TIME_BASE};
+    audio_codec_ctx->time_base = (AVRational){.num = 1,   .den = audio_codec_ctx->sample_rate};
 
     ret = avcodec_open2(audio_codec_ctx, audio_codec, nullptr);
     if (ret < 0)
@@ -295,9 +327,6 @@ int main()
 
     started_time = av_gettime_relative();
 
-    Thread* thread_capture = thread_create("capture");
-    thread_run(thread_capture, capture, nullptr);
-
     Thread* thread_video_encoder = thread_create("video_encoder");
     thread_run(thread_video_encoder, video_encoder, nullptr);
 
@@ -308,21 +337,20 @@ int main()
 
     printf("stoping.\n");
 
-    thread_stop(thread_capture);
+    // thread_stop(thread_capture);
     thread_stop(thread_video_encoder);
     thread_stop(thread_audio_encoder);
 
     // printf("waiting.\n");
 
-    printf("[capture] waiting.\n");
-    thread_wait(thread_capture);
-    printf("[encoder] waiting.\n");
+    printf("[video capture] waiting.\n");
     thread_wait(thread_video_encoder);
+    printf("[audio capture] waiting.\n");
+
     thread_wait(thread_audio_encoder);
 
     printf("finished.\n");
 
-    thread_free(thread_capture);
     thread_free(thread_video_encoder);
     thread_free(thread_audio_encoder);
 
