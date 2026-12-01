@@ -4,7 +4,7 @@ Screen Recorder Example in C using Libav libs
 ## This project only works in Windows systems.
 
 Using D3D11 libs to capture desktop screen.
-libavencoder H264 to codec YUP420 pixels format screen and libavformat to write a MPEG container with H264 codec.
+libavencoder H264 to codec D3D11 format screen + aac codec to capture audio from system using WASAPI and libavformat to write a MPEG container.
 
 and i use the GNU **GCC compiler** using mingw64 headers. So this not work in MSVC (Microsoft C/C++ compiler).
 <h6>what a shame...</h6>
